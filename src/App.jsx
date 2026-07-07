@@ -2,14 +2,140 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
 import {
   Plus, AlertTriangle, CheckCircle2, Clock, Upload, FileText, Trash2, X,
   Search, ChevronRight, ShieldCheck, CalendarClock, Settings as SettingsIcon,
-  Download, Pencil, ArrowLeft, FolderOpen, Loader2, FileSpreadsheet
+  Download, Pencil, ArrowLeft, FolderOpen, Loader2, FileSpreadsheet, ClipboardList, Eye
 } from "lucide-react";
 import * as XLSX from "xlsx";
+import { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType, ShadingType, AlignmentType } from "docx";
 import { supabase, DOCS_BUCKET } from "./supabaseClient";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const INK = "#1F3864";
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // Supabase's typical default cap; raise in Supabase Storage settings if you need more
+
+const RISK_FACTOR_LABELS = [
+  "Nature of the assignment",
+  "Unusual / unexpected service for us or the client?",
+  "Services that lend themselves to money laundering?",
+  "Handling of client money?",
+  "The client",
+  "Unusual or illogical choice of us?",
+  "Key individuals not physically seen?",
+  "Obstructive / evasive regarding ownership, activities, etc?",
+  "A politically exposed person?",
+  "Other (including suspicions, involvement in higher risk countries or illogical funding)?",
+  "Other",
+  "Relevant matters arising from other risk assessments?",
+];
+
+function emptyAssessmentForm(prior) {
+  return {
+    assessmentDate: todayISO(),
+    ownershipConfirmed: false,
+    ownershipComment: prior?.answers?.ownershipComment || "",
+    ownershipSchRef: prior?.answers?.ownershipSchRef || "",
+    clientNoSignificantChange: false,
+    servicesNoChange: false,
+    changesComment: prior?.answers?.changesComment || "",
+    changesSchRef: prior?.answers?.changesSchRef || "",
+    section1Conclusion: "no_further",
+    riskFactors: RISK_FACTOR_LABELS.map((label, i) => ({
+      label,
+      reason: prior?.answers?.riskFactors?.[i]?.reason || "",
+      schRef: prior?.answers?.riskFactors?.[i]?.schRef || "",
+    })),
+    riskRating: prior?.risk_rating || "normal",
+    cddLevel: prior?.cdd_level || "no_further",
+    kycUpdated: true,
+    preparedBy: "",
+    preparedDate: todayISO(),
+    reviewedBy: "",
+    reviewedDate: "",
+  };
+}
+
+async function downloadAssessmentDocx(client, a) {
+  const ans = a.answers || {};
+  const NAVY = "1F3864";
+
+  function cell(text, opts = {}) {
+    const { width, shade, bold } = opts;
+    const white = shade === NAVY;
+    return new TableCell({
+      width: width ? { size: width, type: WidthType.DXA } : undefined,
+      shading: shade ? { type: ShadingType.CLEAR, fill: shade } : undefined,
+      margins: { top: 80, bottom: 80, left: 100, right: 100 },
+      children: [new Paragraph({ children: [new TextRun({ text: text || " ", bold: !!bold, color: white ? "FFFFFF" : undefined })] })],
+    });
+  }
+  function yesNo(v) { return v ? "Yes" : "No"; }
+  function fmtLocal(dateStr) {
+    if (!dateStr) return "—";
+    return new Date(dateStr + "T00:00:00").toLocaleDateString("en-IE", { day: "2-digit", month: "short", year: "numeric" });
+  }
+
+  const doc = new Document({
+    sections: [{
+      properties: { page: { margin: { top: 900, bottom: 900, left: 900, right: 900 } } },
+      children: [
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 200 },
+          children: [new TextRun({ text: "Existing Client Money Laundering Specific Risk Assessment", bold: true, size: 32, color: NAVY })] }),
+        new Paragraph({ spacing: { after: 200 },
+          children: [
+            new TextRun({ text: `Client: `, bold: true }), new TextRun({ text: `${client.name}${client.code ? " (" + client.code + ")" : ""}   ` }),
+            new TextRun({ text: `Assessment date: `, bold: true }), new TextRun({ text: fmtLocal(a.assessment_date) }),
+          ] }),
+
+        new Paragraph({ text: "Where CDD has been carried out previously", heading: HeadingLevel.HEADING_2, spacing: { before: 200, after: 100 } }),
+        new Table({
+          width: { size: 9360, type: WidthType.DXA },
+          rows: [
+            new TableRow({ children: [cell("", { width: 4000, shade: NAVY, bold: true }), cell("Comments", { width: 4360, shade: NAVY, bold: true }), cell("Sch ref", { width: 1000, shade: NAVY, bold: true })] }),
+            new TableRow({ children: [
+              cell(`Confirm ownership & control structure (incl. beneficial ownership) is understood: ${yesNo(ans.ownershipConfirmed)}`, { width: 4000 }),
+              cell(ans.ownershipComment || "", { width: 4360 }), cell(ans.ownershipSchRef || "", { width: 1000 }),
+            ] }),
+            new TableRow({ children: [
+              cell(`No significant change in client: ${yesNo(ans.clientNoSignificantChange)}. No change in services provided: ${yesNo(ans.servicesNoChange)}.`, { width: 4000 }),
+              cell(ans.changesComment || "", { width: 4360 }), cell(ans.changesSchRef || "", { width: 1000 }),
+            ] }),
+          ],
+        }),
+        new Paragraph({ spacing: { before: 150, after: 200 },
+          children: [new TextRun({ text: "Conclusion: ", bold: true }),
+            new TextRun({ text: ans.section1Conclusion === "no_further" ? "No further update to CDD required." : "Further risk assessment undertaken (below)." })] }),
+
+        new Paragraph({ text: "Risk assessment", heading: HeadingLevel.HEADING_2, spacing: { before: 100, after: 100 } }),
+        new Table({
+          width: { size: 9360, type: WidthType.DXA },
+          rows: [
+            new TableRow({ children: [cell("Risk factor", { width: 3200, shade: NAVY, bold: true }), cell("Reasons for higher risk", { width: 5160, shade: NAVY, bold: true }), cell("Sch ref", { width: 1000, shade: NAVY, bold: true })] }),
+            ...(ans.riskFactors || []).map((f) => new TableRow({ children: [
+              cell(f.label, { width: 3200 }), cell(f.reason || "", { width: 5160 }), cell(f.schRef || "", { width: 1000 }),
+            ] })),
+          ],
+        }),
+
+        new Paragraph({ text: "Conclusion", heading: HeadingLevel.HEADING_2, spacing: { before: 200, after: 100 } }),
+        new Paragraph({ spacing: { after: 60 }, children: [new TextRun({ text: "Risk of money laundering / terrorist financing: ", bold: true }), new TextRun({ text: a.risk_rating === "high" ? "HIGH" : "Normal" })] }),
+        new Paragraph({ spacing: { after: 60 }, children: [new TextRun({ text: "CDD required: ", bold: true }), new TextRun({ text: { no_further: "No further", normal: "Normal", enhanced: "Enhanced" }[a.cdd_level] || a.cdd_level })] }),
+        new Paragraph({ spacing: { after: 200 }, children: [new TextRun({ text: "'Know your client' information updated as necessary: ", bold: true }), new TextRun({ text: yesNo(ans.kycUpdated) })] }),
+
+        new Paragraph({ spacing: { after: 100 }, children: [new TextRun({ text: `Prepared by: ${a.prepared_by || "_______________"}    Date: ${a.prepared_date ? fmtLocal(a.prepared_date) : "____________"}` })] }),
+        new Paragraph({ children: [new TextRun({ text: `Reviewed by: ${a.reviewed_by || "_______________"}    Date: ${a.reviewed_date ? fmtLocal(a.reviewed_date) : "____________"}` })] }),
+      ],
+    }],
+  });
+
+  const blob = await Packer.toBlob(doc);
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `Risk Assessment - ${client.name} - ${a.assessment_date}.docx`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 // ---------- date helpers (unchanged from the original) ----------
 function todayISO() {
@@ -148,6 +274,12 @@ export default function App() {
   const [activeDocs, setActiveDocs] = useState([]);
   const [docsLoading, setDocsLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+
+  const [activeAssessments, setActiveAssessments] = useState([]);
+  const [assessmentsLoading, setAssessmentsLoading] = useState(false);
+  const [showAssessmentForm, setShowAssessmentForm] = useState(false);
+  const [assessmentForm, setAssessmentForm] = useState(null);
+  const [savingAssessment, setSavingAssessment] = useState(false);
 
   // ---------- initial load ----------
   useEffect(() => {
@@ -299,6 +431,58 @@ export default function App() {
       setDocsLoading(false);
     })();
   }, [view, activeId]);
+
+  useEffect(() => {
+    if (view !== "detail" || !activeId) { setActiveAssessments([]); return; }
+    (async () => {
+      setAssessmentsLoading(true);
+      const { data, error: e } = await supabase.from("risk_assessments").select("*").eq("client_id", activeId).order("assessment_date", { ascending: false });
+      if (!e) setActiveAssessments(data || []);
+      setAssessmentsLoading(false);
+    })();
+  }, [view, activeId]);
+
+  function openAssessmentForm() {
+    const prior = activeAssessments[0]; // most recent, if any — used to pre-fill risk factor notes
+    setAssessmentForm(emptyAssessmentForm(prior));
+    setShowAssessmentForm(true);
+  }
+  async function saveAssessment(clientId, form) {
+    setSavingAssessment(true);
+    try {
+      const row = {
+        client_id: clientId,
+        assessment_date: form.assessmentDate,
+        risk_rating: form.riskRating,
+        cdd_level: form.cddLevel,
+        answers: {
+          ownershipConfirmed: form.ownershipConfirmed,
+          ownershipComment: form.ownershipComment,
+          ownershipSchRef: form.ownershipSchRef,
+          clientNoSignificantChange: form.clientNoSignificantChange,
+          servicesNoChange: form.servicesNoChange,
+          changesComment: form.changesComment,
+          changesSchRef: form.changesSchRef,
+          section1Conclusion: form.section1Conclusion,
+          riskFactors: form.riskFactors,
+          kycUpdated: form.kycUpdated,
+        },
+        prepared_by: form.preparedBy,
+        prepared_date: form.preparedDate || null,
+        reviewed_by: form.reviewedBy,
+        reviewed_date: form.reviewedDate || null,
+      };
+      const { data, error: e } = await supabase.from("risk_assessments").insert(row).select().single();
+      if (e) { setError("Couldn't save assessment: " + e.message); return; }
+      setActiveAssessments((prev) => [data, ...prev]);
+      // This is what actually marks the annual review as done — same date field the reminders already use.
+      const { error: e2 } = await supabase.from("clients").update({ last_risk_assessment: form.assessmentDate }).eq("id", clientId);
+      if (!e2) setClients((prev) => prev.map((c) => (c.id === clientId ? { ...c, lastRiskAssessment: form.assessmentDate } : c)));
+      setShowAssessmentForm(false);
+    } finally {
+      setSavingAssessment(false);
+    }
+  }
 
   async function handleUpload(clientId, fileList) {
     const files = Array.from(fileList || []);
@@ -531,6 +715,10 @@ export default function App() {
             client={activeClient}
             docs={activeDocs}
             docsLoading={docsLoading}
+            assessments={activeAssessments}
+            assessmentsLoading={assessmentsLoading}
+            onOpenAssessmentForm={openAssessmentForm}
+            onDownloadAssessment={(a) => downloadAssessmentDocx(activeClient, a)}
             onBack={() => { setView("dashboard"); setActiveId(null); }}
             onEdit={() => openEdit(activeClient)}
             onDelete={() => setConfirmDeleteId(activeClient.id)}
@@ -544,6 +732,15 @@ export default function App() {
         )}
       </div>
 
+      {showAssessmentForm && assessmentForm && (
+        <AssessmentFormModal
+          form={assessmentForm}
+          setForm={setAssessmentForm}
+          onCancel={() => setShowAssessmentForm(false)}
+          onSubmit={() => saveAssessment(activeClient.id, assessmentForm)}
+          saving={savingAssessment}
+        />
+      )}
       {showAdd && <ClientFormModal title="Add client" form={form} setForm={setForm} onCancel={() => setShowAdd(false)} onSubmit={saveNewClient} formError={formError} />}
       {showEdit && <ClientFormModal title="Edit client" form={form} setForm={setForm} onCancel={() => setShowEdit(false)} onSubmit={saveEditClient} formError={formError} />}
       {showSettings && <SettingsModal settings={settings} onCancel={() => setShowSettings(false)} onSave={(s) => { persistSettings(s); setShowSettings(false); }} />}
@@ -575,7 +772,7 @@ function ConfirmDialog({ title, message, confirmLabel, onCancel, onConfirm }) {
   );
 }
 
-function ClientDetail({ client, docs, docsLoading, onBack, onEdit, onDelete, onMarkRiskDone, onUpdateIdExpiry, onUpload, onDownload, onDeleteDoc, uploading }) {
+function ClientDetail({ client, docs, docsLoading, assessments, assessmentsLoading, onOpenAssessmentForm, onDownloadAssessment, onBack, onEdit, onDelete, onMarkRiskDone, onUpdateIdExpiry, onUpload, onDownload, onDeleteDoc, uploading }) {
   const fileInputRef = useRef(null);
   const [showIdEdit, setShowIdEdit] = useState(false);
   const [newIdDate, setNewIdDate] = useState(client.idExpiry || "");
@@ -613,11 +810,44 @@ function ClientDetail({ client, docs, docsLoading, onBack, onEdit, onDelete, onM
           <div className="rounded-lg p-4" style={{ background: toneStyles[client.riskS.tone].bg }}>
             <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide" style={{ color: toneStyles[client.riskS.tone].text }}><ShieldCheck size={13} /> AML risk assessment</div>
             <div className="text-sm font-medium mt-1.5" style={{ color: INK }}>{client.riskS.label}</div>
-            <button onClick={onMarkRiskDone} className="text-xs underline mt-2" style={{ color: toneStyles[client.riskS.tone].text }}>Mark completed today</button>
+            <div className="flex items-center gap-3 mt-2 flex-wrap">
+              <button onClick={onOpenAssessmentForm} className="text-xs font-medium underline" style={{ color: toneStyles[client.riskS.tone].text }}>Complete full risk assessment</button>
+              <button onClick={onMarkRiskDone} className="text-xs underline opacity-70" style={{ color: toneStyles[client.riskS.tone].text }} title="Quick mark, no form — e.g. for a new client where this is handled on separate paperwork">
+                Just mark completed today
+              </button>
+            </div>
           </div>
         </div>
         {client.riskRating && <div className="mt-4 text-xs text-slate-500">Risk rating: <span className="font-medium" style={{ color: INK }}>{client.riskRating}</span></div>}
         {client.notes && <div className="mt-3 text-sm text-slate-600 border-t pt-3" style={{ borderColor: "#F1F2F4" }}>{client.notes}</div>}
+      </div>
+
+      <div className="bg-white rounded-xl border p-5 mb-4" style={{ borderColor: "#E5E8EC" }}>
+        <h3 className="text-sm font-semibold mb-3" style={{ color: INK }}>Risk assessment history</h3>
+        {assessmentsLoading ? (
+          <div className="py-6 text-center"><Loader2 className="animate-spin text-slate-300 mx-auto" size={20} /></div>
+        ) : assessments.length === 0 ? (
+          <p className="text-sm text-slate-400 py-2">No completed risk assessments on file yet.</p>
+        ) : (
+          <div className="space-y-1.5">
+            {assessments.map((a) => (
+              <div key={a.id} className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2" style={{ borderColor: "#F1F2F4" }}>
+                <div className="flex items-center gap-2 min-w-0">
+                  <ClipboardList size={15} className="text-slate-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm" style={{ color: INK }}>{fmt(a.assessment_date)}</div>
+                    <div className="text-xs text-slate-400">
+                      Risk: {a.risk_rating === "high" ? "High" : "Normal"} · CDD: {{ no_further: "No further", normal: "Normal", enhanced: "Enhanced" }[a.cdd_level] || a.cdd_level || "—"}
+                    </div>
+                  </div>
+                </div>
+                <button onClick={() => onDownloadAssessment(a)} className="flex items-center gap-1 text-xs font-medium rounded-md px-2 py-1.5 hover:bg-slate-100 shrink-0" style={{ color: "#475569" }}>
+                  <Download size={13} /> Download
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="bg-white rounded-xl border p-5" style={{ borderColor: "#E5E8EC" }}>
@@ -656,6 +886,143 @@ function ClientDetail({ client, docs, docsLoading, onBack, onEdit, onDelete, onM
             ))}
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function AssessmentFormModal({ form, setForm, onCancel, onSubmit, saving }) {
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+  const setFactor = (i, k, v) => setForm((f) => ({
+    ...f,
+    riskFactors: f.riskFactors.map((rf, idx) => (idx === i ? { ...rf, [k]: v } : rf)),
+  }));
+  const inputStyle = { width: "100%", border: "1px solid #E5E8EC", borderRadius: 8, padding: "6px 9px", fontSize: 13, color: INK };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "rgba(15,23,42,0.45)" }}>
+      <div className="bg-white rounded-xl w-full max-w-3xl max-h-[92vh] overflow-y-auto" style={{ fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}>
+        <div className="flex items-center justify-between px-5 py-4 border-b sticky top-0 bg-white z-10" style={{ borderColor: "#F1F2F4" }}>
+          <div>
+            <h3 className="font-bold text-base" style={{ color: INK }}>Existing Client Risk Assessment</h3>
+            <p className="text-xs text-slate-500">Digital version of the annual money laundering risk assessment</p>
+          </div>
+          <button type="button" onClick={onCancel}><X size={18} className="text-slate-400" /></button>
+        </div>
+
+        <div className="px-5 py-4 space-y-5">
+          <Field label="Assessment date">
+            <input type="date" value={form.assessmentDate} onChange={(e) => set("assessmentDate", e.target.value)} style={inputStyle} />
+          </Field>
+
+          {/* Section 1 */}
+          <div className="rounded-lg border p-3" style={{ borderColor: "#E5E8EC" }}>
+            <h4 className="text-xs font-semibold uppercase tracking-wide mb-3" style={{ color: INK }}>Where CDD has been carried out previously</h4>
+
+            <div className="space-y-1.5 mb-3">
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-0.5" checked={form.ownershipConfirmed} onChange={(e) => set("ownershipConfirmed", e.target.checked)} />
+                Confirm we fully understand the ownership and control structure, including beneficial ownership.
+              </label>
+              <div className="grid grid-cols-3 gap-2 pl-6">
+                <input placeholder="Comment" value={form.ownershipComment} onChange={(e) => set("ownershipComment", e.target.value)} style={inputStyle} className="col-span-2" />
+                <input placeholder="Sch ref" value={form.ownershipSchRef} onChange={(e) => set("ownershipSchRef", e.target.value)} style={inputStyle} />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-sm">Since we last carried out work for the client, consider whether:</p>
+              <label className="flex items-start gap-2 text-sm pl-2">
+                <input type="checkbox" className="mt-0.5" checked={form.clientNoSignificantChange} onChange={(e) => set("clientNoSignificantChange", e.target.checked)} />
+                No significant change in the client.
+              </label>
+              <label className="flex items-start gap-2 text-sm pl-2">
+                <input type="checkbox" className="mt-0.5" checked={form.servicesNoChange} onChange={(e) => set("servicesNoChange", e.target.checked)} />
+                No change in the nature / extent of services we provide.
+              </label>
+              <div className="grid grid-cols-3 gap-2 pl-6">
+                <input placeholder="Comment" value={form.changesComment} onChange={(e) => set("changesComment", e.target.value)} style={inputStyle} className="col-span-2" />
+                <input placeholder="Sch ref" value={form.changesSchRef} onChange={(e) => set("changesSchRef", e.target.value)} style={inputStyle} />
+              </div>
+            </div>
+
+            <div className="mt-3 pt-3 border-t" style={{ borderColor: "#F1F2F4" }}>
+              <p className="text-xs font-medium text-slate-500 mb-1.5">Conclusion — as a result of the above:</p>
+              <label className="flex items-center gap-2 text-sm mb-1">
+                <input type="radio" name="s1conclusion" checked={form.section1Conclusion === "no_further"} onChange={() => set("section1Conclusion", "no_further")} />
+                No further update to CDD is required
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="radio" name="s1conclusion" checked={form.section1Conclusion === "further_assessment"} onChange={() => set("section1Conclusion", "further_assessment")} />
+                Will undertake further risk assessment below
+              </label>
+            </div>
+          </div>
+
+          {/* Section 2 */}
+          <div className="rounded-lg border p-3" style={{ borderColor: "#E5E8EC" }}>
+            <h4 className="text-xs font-semibold uppercase tracking-wide mb-1" style={{ color: INK }}>Risk assessment</h4>
+            <p className="text-xs text-slate-500 mb-3">Record any reasons why there may be a higher than normal risk associated with this client.</p>
+            <div className="space-y-2">
+              {form.riskFactors.map((rf, i) => (
+                <div key={i} className="grid grid-cols-12 gap-2 items-start">
+                  <div className="col-span-4 text-xs text-slate-600 pt-1.5">{rf.label}</div>
+                  <input placeholder="Reasons for higher risk" value={rf.reason} onChange={(e) => setFactor(i, "reason", e.target.value)} style={inputStyle} className="col-span-6" />
+                  <input placeholder="Sch ref" value={rf.schRef} onChange={(e) => setFactor(i, "schRef", e.target.value)} style={inputStyle} className="col-span-2" />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Final conclusion */}
+          <div className="rounded-lg border p-3" style={{ borderColor: "#E5E8EC" }}>
+            <h4 className="text-xs font-semibold uppercase tracking-wide mb-3" style={{ color: INK }}>Conclusion</h4>
+            <div className="grid grid-cols-2 gap-3 mb-3">
+              <Field label="Risk of money laundering / terrorist financing">
+                <select value={form.riskRating} onChange={(e) => set("riskRating", e.target.value)} style={inputStyle}>
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                </select>
+              </Field>
+              <Field label="CDD required">
+                <select value={form.cddLevel} onChange={(e) => set("cddLevel", e.target.value)} style={inputStyle}>
+                  <option value="no_further">No further</option>
+                  <option value="normal">Normal</option>
+                  <option value="enhanced">Enhanced</option>
+                </select>
+              </Field>
+            </div>
+            <label className="flex items-center gap-2 text-sm mb-1">
+              <input type="checkbox" checked={form.kycUpdated} onChange={(e) => set("kycUpdated", e.target.checked)} />
+              Have updated our 'know your client' information as necessary
+            </label>
+            <p className="text-xs text-slate-400 mt-2">
+              Note: Enhanced CDD is required where key individuals have not been physically seen, or where the client is / was a politically exposed person.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Prepared by">
+              <input value={form.preparedBy} onChange={(e) => set("preparedBy", e.target.value)} style={inputStyle} />
+            </Field>
+            <Field label="Date prepared">
+              <input type="date" value={form.preparedDate} onChange={(e) => set("preparedDate", e.target.value)} style={inputStyle} />
+            </Field>
+            <Field label="Reviewed by">
+              <input value={form.reviewedBy} onChange={(e) => set("reviewedBy", e.target.value)} style={inputStyle} />
+            </Field>
+            <Field label="Date reviewed">
+              <input type="date" value={form.reviewedDate} onChange={(e) => set("reviewedDate", e.target.value)} style={inputStyle} />
+            </Field>
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 px-5 py-4 border-t sticky bottom-0 bg-white" style={{ borderColor: "#F1F2F4" }}>
+          <button type="button" onClick={onCancel} className="px-3.5 py-2 rounded-lg text-sm font-medium border" style={{ borderColor: "#E5E8EC", color: "#475569" }}>Cancel</button>
+          <button type="button" onClick={onSubmit} disabled={saving} className="px-3.5 py-2 rounded-lg text-sm font-medium text-white disabled:opacity-60 flex items-center gap-1.5" style={{ background: INK }}>
+            {saving && <Loader2 size={14} className="animate-spin" />} Save assessment
+          </button>
+        </div>
       </div>
     </div>
   );
